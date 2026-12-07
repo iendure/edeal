@@ -503,6 +503,14 @@ git tag -a v1.2.0 -m "eDeal v1.2.0 — initial public release"
 git push origin v1.2.0
 ~~~
 
+
+
+
+
+
+
+
+
 ## Common Search Terms
 
 <sub>
@@ -517,5 +525,46 @@ markdown publishing · epub publishing · knowledge management markdown ·
 ebook library converter · epub library · epub batch processing ·
 epub metadata priority · opf xml metadata · calibre user metadata · epub spine parser ·
 prologue preface epilogue appendix · peripheral matter detection ·
-per-book metadata index ·
+per-book metadata index · static site ebook pipeline
+</sub>
+
+## Tags
+
+<sub>
+epub · markdown · ebook · converter · batch-converter · tui · python ·
+ebooklib · beautifulsoup · markdownify · pyyaml · rich · prompt-toolkit ·
+calibre · opf · xml · metadata · toc · chapter-splitter · image-extractor ·
+multilingual · arch-linux · linux · self-hosted · open-source · mit-license ·
+knowledge-management · publishing · endure · built-to-last
+</sub>
+
+## Part of ENDURE
+
+<p align="center"><a href="https://endure.digital/" title="ENDURE Digital Web Portal"><img src="https://raw.githubusercontent.com/iendure/iendure/refs/heads/main/logo.svg" alt="ENDURE Digital" width="240" /></a></p>
+
+**eDeal is built and maintained by [ENDURE](https://endure.digital/)**,
+a house of focused, durable tools. Discover the full catalogue at
+[endure.digital/brands](https://endure.digital/brands).
+
+<p align="center">
+  <a href="https://endure.digital/">Website</a> ·
+  <a href="https://endure.digital/brands">ENDURE brands</a> ·
+  <a href="https://github.com/iendure">GitHub</a> ·
+  <a href="https://contact.endure.digital/">Contact ENDURE Digital</a> ·
+  <a href="https://w.endure.digital/">WhatsApp</a>
+</p>
+
+## ENDURE Ecosystem
+
+<p align="center">
+  <a href="https://endure.digital/en/lab/">Software Lab (EN)</a> ·
+  <a href="https://endure.digital/es/lab/">Software Lab (ES)</a> ·
+  <a href="https://www.instagram.com/endure.digital/">Instagram</a> ·
+  <a href="https://www.facebook.com/endure.digital/">Facebook</a> ·
+  <a href="https://www.youtube.com/@endure.digital/">YouTube</a> ·
+  <a href="https://www.youtube.com/channel/UCQv4j7F_mHMTt1unTHj_t9Q?sub_confirmation=1">Subscribe</a> ·
+  <a href="https://x.com/endure_digital">X</a>
+</p>
+
+<sub>© ENDURE (@iendure) — Fernando José Caicedo Albarello · [endure.digital](https://endure.digital/)</sub>
 
