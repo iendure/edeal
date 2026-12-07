@@ -22,7 +22,7 @@
 
 </div>
 
-![ENDURE eDeal Project](https://github.com/iendure/edeal/blob/main/eDeal.jpg?raw=true)
+![ENDURE eDeal Project](https://github.com/iendure/edeal/blob/main/og-image.jpg?raw=true)
 
 ## Executive Summary & Quick Start {#executive-summary}
 
