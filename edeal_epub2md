@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+"""
+===============================================================================
+Project Name  : edeal_epub2md
+Script Name   : edeal_epub2md_tui_1.2.py
+Version       : 1.2
+Description   : Interactive Arch Linux TUI batch converter from EPUB to
+                standardized multilingual Markdown hierarchies with XML/OPF/Calibre
+                metadata priority, part/chapter resolution, peripheral matter in
+                part_01, book-wide image numbering, cross-platform filename
+                sanitization, and index.yaml export.
+Author        : ENDURE
+Website       : https://endure.digital
+GitHub        : https://github.com/iendure (@iendure)
+YouTube       : https://www.youtube.com/@endure.digital
+Platform      : Arch Linux (Python 3.10+)
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import unicodedata
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import ebooklib
+import yaml
+from bs4 import BeautifulSoup, Tag
+from ebooklib import epub
+from markdownify import markdownify as md
+from prompt_toolkit.shortcuts import radiolist_dialog
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Prompt
+from rich.table import Table
+
+# ---------------------------------------------------------------------------
+# Version, Brand & SEO Constants
+# ---------------------------------------------------------------------------
+
+PROJECT_NAME = "edeal_epub2md"
+SCRIPT_VERSION = "1.2"
+SCRIPT_FILENAME = "edeal_epub2md_tui_1.2.py"
+
+AUTHOR_BRAND = "ENDURE"
+AUTHOR_WEB = "https://endure.digital"
+AUTHOR_GITHUB = "https://github.com/iendure"
+AUTHOR_GITHUB_HANDLE = "@iendure"
+AUTHOR_YOUTUBE = "https://www.youtube.com/@endure.digital"
+
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".svg"}
+
+# Windows + macOS + Linux forbidden characters and control characters
+INVALID_FS_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+# Overwrite choices
+OVERWRITE_SKIP = "skip"
+OVERWRITE_CHAPTER = "overwrite_chapter"
+OVERWRITE_BOOK = "overwrite_book"
+OVERWRITE_ALL_BOOKS = "overwrite_all_books"
+
+# Front / back matter tokens mapped as chapters inside part_01
+PERIPHERAL_CHAPTER_PATTERNS = (
+    r"\bprolog(?:ue|o)?\b",
+    r"\bpr[óo]logo\b",
+    r"\bpreface\b",
+    r"\bprefacio\b",
+    r"\bforeword\b",
+    r"\bintroduct(?:ion|ory)\b",
+    r"\bintroducci[óo]n\b",
+    r"\bintrodu[çc][ãa]o\b",
+    r"\bepilog(?:ue|o)?\b",
+    r"\bep[íi]logo\b",
+    r"\bafterword\b",
+    r"\bappendix\b",
+    r"\bap[ée]ndice\b",
+    r"\bpostscript\b",
+    r"\bposfacio\b",
+    r"\bposf[áa]cio\b",
+)
+PERIPHERAL_RE = re.compile("|".join(PERIPHERAL_CHAPTER_PATTERNS), re.IGNORECASE)
+
+PART_HEADING_RE = re.compile(
+    r"^\s*(?:part|parte|partie|teil)\s+([0-9ivxlcdm]+)\b",
+    re.IGNORECASE,
+)
+PART_HREF_RE = re.compile(r"(?:^|[/_\-])part[_\-\s]*0*(\d+)(?:[/_\-.]|$)", re.IGNORECASE)
+
+CHAPTER_HEADING_RE = re.compile(
+    r"^\s*(?:chapter|cap[íi]tulo|chapitre|kapitel|cap[ií]tolo)\s+([0-9ivxlcdm]+)\b",
+    re.IGNORECASE,
+)
+
+FICTION_GENRE_KEYWORDS = {
+    "fiction", "ficción", "ficcao", "ficção", "novel", "novela", "romance",
+    "fantasy", "fantasía", "fantasia", "sci-fi", "science fiction",
+    "ciencia ficción", "ficção científica", "mystery", "misterio", "thriller",
+    "horror", "terror", "adventure", "aventura", "historical fiction",
+    "literary fiction", "short stories", "cuentos", "poetry", "poesía", "drama",
+    "dystopia", "cyberpunk", "space opera", "crime", "detective", "suspense",
+}
+
+NONFICTION_GENRE_KEYWORDS = {
+    "non-fiction", "nonfiction", "no ficción", "não ficção", "nao ficcao",
+    "biography", "biografía", "biografia", "autobiography", "memoir", "memorias",
+    "history", "historia", "philosophy", "filosofía", "filosofia", "psychology",
+    "psicología", "psicologia", "science", "ciencia", "technology", "tecnología",
+    "programming", "programación", "software", "business", "negocios",
+    "economics", "economía", "economia", "self-help", "autoayuda", "politics",
+    "política", "politica", "essay", "ensayo", "reference", "guide", "guía",
+    "journalism", "periodismo", "sociology", "sociología", "health", "salud",
+    "marketing", "seo", "productivity",
+}
+
+console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BookMetadata:
+    language: str = "und"
+    author_name_lastname: str = "Unknown Author"
+    year: str = "0000"
+    category_type: str = "non-fiction"
+    genres: List[str] = field(default_factory=lambda: ["General", "Literature", "Reference"])
+    title: str = "Untitled"
+    source_epub: str = ""
+    source_xml: Optional[str] = None
+    metadata_source: str = "epub"
+    publisher: Optional[str] = None
+    identifiers: List[str] = field(default_factory=list)
+    description: Optional[str] = None
+
+    def normalized_three_genres(self) -> List[str]:
+        """Return exactly 3 sanitized genre labels for folder naming."""
+        cleaned: List[str] = []
+        seen = set()
+        for g in self.genres:
+            s = sanitize_fs_name(g)
+            key = s.lower()
+            if s and key not in seen:
+                seen.add(key)
+                cleaned.append(s)
+            if len(cleaned) == 3:
+                break
+
+        fallbacks = ["General", "Literature", "Reference"]
+        idx = 0
+        while len(cleaned) < 3:
+            fb = sanitize_fs_name(fallbacks[idx % len(fallbacks)])
+            key = fb.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(fb)
+            else:
+                cleaned.append(f"{fb} {len(cleaned) + 1}")
+            idx += 1
+
+        return cleaned[:3]
+
+    def folder_name(self) -> str:
+        """
+        Format:
+        [[lang]] ((Name Lastname)) [[year; fiction|non-fiction]] {{genre, genre, genre}} Title
+        """
+        lang = sanitize_fs_name(self.language.lower() or "und")
+        author = sanitize_fs_name(self.author_name_lastname or "Unknown Author")
+        year = sanitize_fs_name(self.year or "0000")
+        cat = "fiction" if self.category_type == "fiction" else "non-fiction"
+        g1, g2, g3 = self.normalized_three_genres()
+        title = sanitize_fs_name(self.title or "Untitled")
+        return f"[[{lang}]] (({author})) [[{year}; {cat}]] {{{{{g1}, {g2}, {g3}}}}} {title}"
+
+    def to_yaml_dict(self, total_parts: int, total_chapters: int, total_images: int) -> Dict[str, Any]:
+        return {
+            "project": PROJECT_NAME,
+            "version": SCRIPT_VERSION,
+            "language": self.language,
+            "author": self.author_name_lastname,
+            "year": self.year,
+            "type": self.category_type,
+            "genres": self.normalized_three_genres(),
+            "title": self.title,
+            "publisher": self.publisher,
+            "identifiers": self.identifiers,
+            "description": self.description,
+            "metadata_priority_used": self.metadata_source,
+            "source_files": {
+                "epub": self.source_epub,
+                "xml_or_opf": self.source_xml,
+            },
+            "stats": {
+                "parts": total_parts,
+                "chapters": total_chapters,
+                "images": total_images,
+            },
+            "generator": {
+                "project": PROJECT_NAME,
+                "script": SCRIPT_FILENAME,
+                "version": SCRIPT_VERSION,
+                "author": AUTHOR_BRAND,
+                "handle": AUTHOR_GITHUB_HANDLE,
+                "website": AUTHOR_WEB,
+                "github": AUTHOR_GITHUB,
+                "youtube": AUTHOR_YOUTUBE,
+            },
+        }
+
+
+@dataclass
+class ChapterUnit:
+    part_num: int
+    chapter_num: int
+    title: str
+    html_content: str
+    epub_href: str
+    is_peripheral: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Filesystem Sanitization (Windows + macOS + Linux Safe)
+# ---------------------------------------------------------------------------
+
+def sanitize_fs_name(raw: str, replacement: str = "") -> str:
+    """
+    Remove characters invalid in Windows, macOS, and Linux file/directory names.
+    Preserves parentheses inside Title since structure uses ((...)), [[...]], {{...}}.
+    """
+    if not raw:
+        return ""
+    text = unicodedata.normalize("NFC", str(raw))
+    text = INVALID_FS_CHARS_RE.sub(replacement, text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.rstrip(" .")
+    base_token = text.split(".", 1)[0].upper()
+    if base_token in WINDOWS_RESERVED_NAMES:
+        text = f"_{text}_"
+    return text
+
+
+def normalize_language_code(raw_lang: str) -> str:
+    if not raw_lang:
+        return "und"
+    cleaned = raw_lang.strip().lower().replace("_", "-")
+    primary = re.split(r"[-/;,|\s]+", cleaned)[0]
+    name_map = {
+        "english": "en", "inglés": "en", "ingles": "en",
+        "spanish": "es", "español": "es", "espanol": "es", "castellano": "es",
+        "italian": "it", "italiano": "it",
+        "portuguese": "pt", "portugués": "pt", "portugues": "pt",
+        "french": "fr", "francés": "fr", "frances": "fr",
+        "german": "de", "alemán": "de", "aleman": "de",
+    }
+    if primary in name_map:
+        return name_map[primary]
+    code = re.sub(r"[^a-z]", "", primary)
+    return code[:3] if code else "und"
+
+
+def format_author_name_lastname(raw_author: str) -> str:
+    raw_author = re.sub(r"\s+", " ", (raw_author or "").strip())
+    if not raw_author:
+        return "Unknown Author"
+    if "," in raw_author:
+        parts = [p.strip() for p in raw_author.split(",", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return f"{parts[1]} {parts[0]}"
+    return raw_author
+
+
+def extract_year(raw_date: str) -> str:
+    if not raw_date:
+        return "0000"
+    match = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", str(raw_date))
+    return match.group(1) if match else "0000"
+
+
+def classify_fiction_nonfiction(
+    explicit_type: Optional[str],
+    genres: List[str],
+    raw_blob: str = "",
+) -> str:
+    if explicit_type:
+        low = explicit_type.strip().lower().replace("_", "-")
+        if low in {"non-fiction", "nonfiction", "no-ficcion", "no-ficción", "nao-ficcao", "não-ficção"}:
+            return "non-fiction"
+        if low in {"fiction", "ficcion", "ficción", "ficcao", "ficção"}:
+            return "fiction"
+
+    tokens = {g.strip().lower() for g in genres if g.strip()}
+    for g in list(tokens):
+        for piece in re.split(r"[/,&|-]+", g):
+            piece = piece.strip()
+            if piece:
+                tokens.add(piece)
+
+    nonfic_hits = sum(1 for t in tokens if t in NONFICTION_GENRE_KEYWORDS)
+    fic_hits = sum(1 for t in tokens if t in FICTION_GENRE_KEYWORDS)
+
+    if nonfic_hits > fic_hits:
+        return "non-fiction"
+    if fic_hits > nonfic_hits:
+        return "fiction"
+
+    blob_low = raw_blob.lower()
+    if re.search(r"\b(non-?fiction|no ficci[óo]n|n[ãa]o fic[çc][ãa]o)\b", blob_low):
+        return "non-fiction"
+    if re.search(r"\b(fiction|ficci[óo]n|fic[çc][ãa]o|novel|novela)\b", blob_low):
+        return "fiction"
+
+    return "non-fiction"
+
+
+# ---------------------------------------------------------------------------
+# XML / OPF / Calibre & EPUB Metadata Resolution
+# ---------------------------------------------------------------------------
+
+def _parse_calibre_user_meta_json(raw_val: str) -> Optional[str]:
+    try:
+        parsed = json.loads(raw_val)
+        if isinstance(parsed, dict) and "#value#" in parsed:
+            val = parsed["#value#"]
+            if isinstance(val, list):
+                return ", ".join(str(x) for x in val if x)
+            if val is not None:
+                return str(val)
+    except Exception:
+        pass
+    return None
+
+
+def parse_xml_metadata(xml_path: Path) -> Dict[str, Any]:
+    data: Dict[str, Any] = {}
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+    except ET.ParseError:
+        return data
+
+    tags_map: Dict[str, List[str]] = {}
+    meta_kv: Dict[str, List[str]] = {}
+    identifiers: List[str] = []
+
+    for elem in root.iter():
+        local = elem.tag.split("}")[-1].lower()
+        txt = (elem.text or "").strip()
+        if txt:
+            tags_map.setdefault(local, []).append(txt)
+            if local == "identifier":
+                scheme = elem.attrib.get("{http://www.idpf.org/2007/opf}scheme") or elem.attrib.get("scheme")
+                identifiers.append(f"{scheme}:{txt}" if scheme else txt)
+
+        if local == "meta":
+            m_name = (elem.attrib.get("name") or elem.attrib.get("property") or "").strip().lower()
+            m_content = (elem.attrib.get("content") or txt).strip()
+            if m_name and m_content:
+                decoded = _parse_calibre_user_meta_json(m_content)
+                final_val = decoded if decoded is not None else m_content
+                meta_kv.setdefault(m_name, []).append(final_val)
+
+    if identifiers:
+        data["identifiers"] = identifiers
+
+    for key in ("title", "book_title", "dc:title"):
+        if tags_map.get(key):
+            data["title"] = tags_map[key][0]
+            break
+
+    for key in ("creator", "author", "dc:creator"):
+        if tags_map.get(key):
+            data["author"] = format_author_name_lastname(tags_map[key][0])
+            break
+
+    for key in ("language", "lang", "dc:language"):
+        if tags_map.get(key):
+            data["language"] = normalize_language_code(tags_map[key][0])
+            break
+
+    for key in ("date", "pubdate", "year", "dc:date"):
+        if tags_map.get(key):
+            yr = extract_year(tags_map[key][0])
+            if yr != "0000":
+                data["year"] = yr
+                break
+
+    if tags_map.get("publisher"):
+        data["publisher"] = tags_map["publisher"][0]
+    if tags_map.get("description"):
+        data["description"] = tags_map["description"][0]
+
+    genres: List[str] = []
+    for key in ("subject", "genre", "tag", "tags"):
+        for val in tags_map.get(key, []):
+            for piece in re.split(r"[,;/|]", val):
+                piece = piece.strip()
+                if piece and piece.lower() not in {g.lower() for g in genres}:
+                    genres.append(piece)
+
+    for m_key, m_vals in meta_kv.items():
+        if any(k in m_key for k in ("genre", "tag", "subject", "category")):
+            for val in m_vals:
+                for piece in re.split(r"[,;/|]", val):
+                    piece = piece.strip()
+                    if piece and piece.lower() not in {g.lower() for g in genres}:
+                        genres.append(piece)
+
+    if genres:
+        data["genres"] = genres
+
+    explicit_type: Optional[str] = None
+    for m_key, m_vals in meta_kv.items():
+        if any(k in m_key for k in ("fiction", "nonfiction", "non-fiction", "category", "type", "#type", "#kind", "#format")):
+            for val in m_vals:
+                low = val.strip().lower()
+                if "non-fiction" in low or "nonfiction" in low or "no ficción" in low or "no ficcion" in low:
+                    explicit_type = "non-fiction"
+                    break
+                if "fiction" in low or "ficción" in low or "ficcion" in low:
+                    explicit_type = "fiction"
+                    break
+        if explicit_type:
+            break
+
+    if not explicit_type:
+        for t_val in tags_map.get("type", []):
+            low = t_val.strip().lower()
+            if "non-fiction" in low or "nonfiction" in low:
+                explicit_type = "non-fiction"
+                break
+            if "fiction" in low:
+                explicit_type = "fiction"
+                break
+
+    if explicit_type:
+        data["explicit_type"] = explicit_type
+
+    return data
+
+
+def find_associated_xml(epub_path: Path) -> Optional[Path]:
+    parent = epub_path.parent
+    prioritized = [
+        epub_path.with_suffix(".opf"),
+        epub_path.with_suffix(".xml"),
+        parent / "metadata.opf",
+        parent / "metadata.xml",
+    ]
+    for cand in prioritized:
+        if cand.exists() and cand.is_file():
+            return cand
+
+    opf_files = sorted(parent.glob("*.opf"))
+    if len(opf_files) == 1:
+        return opf_files[0]
+
+    xml_files = sorted(parent.glob("*.xml"))
+    if len(xml_files) == 1:
+        return xml_files[0]
+
+    return None
+
+
+def extract_epub_metadata(book: epub.EpubBook, fallback_stem: str) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {}
+
+    titles = book.get_metadata("DC", "title")
+    meta["title"] = titles[0][0].strip() if (titles and titles[0][0]) else fallback_stem
+
+    creators = book.get_metadata("DC", "creator")
+    meta["author"] = (
+        format_author_name_lastname(creators[0][0])
+        if (creators and creators[0][0])
+        else "Unknown Author"
+    )
+
+    langs = book.get_metadata("DC", "language")
+    meta["language"] = normalize_language_code(langs[0][0]) if (langs and langs[0][0]) else "und"
+
+    dates = book.get_metadata("DC", "date")
+    year = "0000"
+    for d in dates:
+        if d and d[0]:
+            yr = extract_year(d[0])
+            if yr != "0000":
+                year = yr
+                break
+    meta["year"] = year
+
+    publishers = book.get_metadata("DC", "publisher")
+    if publishers and publishers[0][0]:
+        meta["publisher"] = publishers[0][0].strip()
+
+    descriptions = book.get_metadata("DC", "description")
+    if descriptions and descriptions[0][0]:
+        meta["description"] = BeautifulSoup(descriptions[0][0], "html.parser").get_text(" ", strip=True)
+
+    identifiers: List[str] = []
+    for ident in book.get_metadata("DC", "identifier"):
+        if ident and ident[0]:
+            identifiers.append(str(ident[0]).strip())
+    if identifiers:
+        meta["identifiers"] = identifiers
+
+    genres: List[str] = []
+    for s in book.get_metadata("DC", "subject"):
+        if s and s[0]:
+            for piece in re.split(r"[,;/|]", s[0]):
+                piece = piece.strip()
+                if piece and piece.lower() not in {g.lower() for g in genres}:
+                    genres.append(piece)
+    meta["genres"] = genres if genres else ["General", "Literature", "Reference"]
+
+    explicit_type: Optional[str] = None
+    for _, attrs in book.get_metadata("OPF", "meta"):
+        if not isinstance(attrs, dict):
+            continue
+        m_name = (attrs.get("name") or attrs.get("property") or "").lower()
+        m_val = attrs.get("content") or ""
+        decoded = _parse_calibre_user_meta_json(m_val)
+        final_val = (decoded or m_val).strip()
+        if any(k in m_name for k in ("fiction", "nonfiction", "type", "category")):
+            low = final_val.lower()
+            if "non-fiction" in low or "nonfiction" in low or "no ficción" in low:
+                explicit_type = "non-fiction"
+                break
+            if "fiction" in low or "ficción" in low:
+                explicit_type = "fiction"
+                break
+        if any(k in m_name for k in ("genre", "tag", "subject")) and final_val:
+            for piece in re.split(r"[,;/|]", final_val):
+                piece = piece.strip()
+                if piece and piece.lower() not in {g.lower() for g in genres}:
+                    genres.append(piece)
+
+    if explicit_type:
+        meta["explicit_type"] = explicit_type
+
+    return meta
+
+
+def resolve_book_metadata(epub_path: Path, book: epub.EpubBook) -> BookMetadata:
+    epub_meta = extract_epub_metadata(book, epub_path.stem)
+    xml_path = find_associated_xml(epub_path)
+    xml_meta = parse_xml_metadata(xml_path) if xml_path else {}
+
+    has_xml = bool(xml_meta)
+    metadata_source = "xml_priority_merged_with_epub" if has_xml else "epub_only"
+
+    title = str(xml_meta.get("title") or epub_meta.get("title") or epub_path.stem)
+    author = str(xml_meta.get("author") or epub_meta.get("author") or "Unknown Author")
+    language = str(xml_meta.get("language") or epub_meta.get("language") or "und")
+    year = str(xml_meta.get("year") or epub_meta.get("year") or "0000")
+
+    if xml_meta.get("genres"):
+        genres = list(xml_meta["genres"])
+    else:
+        genres = list(epub_meta.get("genres") or ["General", "Literature", "Reference"])
+
+    explicit_type = xml_meta.get("explicit_type") or epub_meta.get("explicit_type")
+    raw_context_blob = f"{title} {' '.join(genres)} {xml_meta.get('description') or epub_meta.get('description') or ''}"
+    category_type = classify_fiction_nonfiction(explicit_type, genres, raw_context_blob)
+
+    identifiers = list(
+        dict.fromkeys(
+            (xml_meta.get("identifiers") or []) + (epub_meta.get("identifiers") or [])
+        )
+    )
+
+    return BookMetadata(
+        language=language,
+        author_name_lastname=author,
+        year=year,
+        category_type=category_type,
+        genres=genres,
+        title=title,
+        source_epub=str(epub_path),
+        source_xml=str(xml_path) if xml_path else None,
+        metadata_source=metadata_source,
+        publisher=xml_meta.get("publisher") or epub_meta.get("publisher"),
+        identifiers=identifiers,
+        description=xml_meta.get("description") or epub_meta.get("description"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# TOC / Spine Part & Chapter Structure Resolution
+# ---------------------------------------------------------------------------
+
+def _parse_roman_or_int(token: str) -> Optional[int]:
+    token = token.strip().lower()
+    if token.isdigit():
+        val = int(token)
+        return val if val > 0 else None
+    roman_map = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+    if not re.fullmatch(r"[ivxlcdm]+", token):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(token):
+        curr = roman_map[ch]
+        if curr < prev:
+            total -= curr
+        else:
+            total += curr
+            prev = curr
+    return total if total > 0 else None
+
+
+def _flatten_toc_entries(toc_items: Any) -> Dict[str, Tuple[Optional[int], str]]:
+    mapping: Dict[str, Tuple[Optional[int], str]] = {}
+
+    def walk(nodes: Any, active_part: Optional[int]) -> None:
+        if isinstance(nodes, (list, tuple)):
+            if len(nodes) == 2 and isinstance(nodes[1], (list, tuple)):
+                head, children = nodes
+                next_part = _inspect_toc_node(head, active_part)
+                walk(children, next_part)
+                return
+            for item in nodes:
+                walk(item, active_part)
+        else:
+            _inspect_toc_node(nodes, active_part)
+
+    def _inspect_toc_node(node: Any, active_part: Optional[int]) -> Optional[int]:
+        title = getattr(node, "title", "") or ""
+        href = getattr(node, "href", "") or ""
+        clean_href = href.split("#", 1)[0].lstrip("./")
+
+        m = PART_HEADING_RE.match(title)
+        next_part = active_part
+        if m:
+            parsed_num = _parse_roman_or_int(m.group(1))
+            if parsed_num:
+                next_part = parsed_num
+
+        if clean_href and clean_href not in mapping:
+            mapping[clean_href] = (next_part, title)
+
+        return next_part
+
+    walk(toc_items, None)
+    return mapping
+
+
+def extract_chapters_and_parts(book: epub.EpubBook) -> Tuple[List[ChapterUnit], int]:
+    toc_map = _flatten_toc_entries(book.toc)
+
+    spine_ids = [item_id for item_id, _ in book.spine]
+    items_by_id = {item.get_id(): item for item in book.get_items()}
+    docs = [
+        items_by_id[iid]
+        for iid in spine_ids
+        if iid in items_by_id and items_by_id[iid].get_type() == ebooklib.ITEM_DOCUMENT
+    ]
+    if not docs:
+        docs = list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+
+    raw_items: List[Tuple[str, str, BeautifulSoup, Optional[int], bool]] = []
+    any_part_detected = False
+
+    for doc in docs:
+        href = doc.get_name().replace("\\", "/").lstrip("./")
+        raw_html = doc.get_content().decode("utf-8", errors="replace")
+        soup = BeautifulSoup(raw_html, "html.parser")
+
+        if not soup.get_text(" ", strip=True) and not soup.find_all("img"):
+            continue
+
+        toc_part, toc_title = toc_map.get(href, (None, ""))
+        heading_title = ""
+        for tag_name in ("h1", "h2", "h3", "title"):
+            el = soup.find(tag_name)
+            if el and el.get_text(" ", strip=True):
+                heading_title = el.get_text(" ", strip=True)
+                break
+
+        title = toc_title.strip() or heading_title.strip() or Path(href).stem
+        probe = f"{title} {Path(href).stem}"
+        is_peripheral = bool(PERIPHERAL_RE.search(probe)) and not CHAPTER_HEADING_RE.match(title)
+
+        part_num: Optional[int] = toc_part
+        if part_num is None:
+            mh = PART_HEADING_RE.match(title)
+            if mh:
+                part_num = _parse_roman_or_int(mh.group(1))
+        if part_num is None:
+            mf = PART_HREF_RE.search(href)
+            if mf:
+                part_num = int(mf.group(1))
+
+        if part_num is not None:
+            any_part_detected = True
+
+        raw_items.append((href, title, soup, part_num, is_peripheral))
+
+    has_parts_or_peripherals = any_part_detected or any(x[4] for x in raw_items)
+
+    chapters: List[ChapterUnit] = []
+    current_part = 1 if has_parts_or_peripherals else 0
+    chapter_counter = 0
+    max_part = current_part
+
+    for href, title, soup, detected_part, is_peripheral in raw_items:
+        chapter_counter += 1
+
+        if is_peripheral:
+            assigned_part = 1
+        elif detected_part is not None:
+            current_part = detected_part
+            assigned_part = current_part
+        else:
+            assigned_part = current_part if current_part > 0 else 1
+
+        if assigned_part > max_part:
+            max_part = assigned_part
+
+        body = soup.body if soup.body else soup
+        chapters.append(
+            ChapterUnit(
+                part_num=assigned_part,
+                chapter_num=chapter_counter,
+                title=title,
+                html_content=str(body),
+                epub_href=href,
+                is_peripheral=is_peripheral,
+            )
+        )
+
+    return chapters, max_part
+
+
+# ---------------------------------------------------------------------------
+# Book-Wide Image Counter & Markdown Rendering
+# ---------------------------------------------------------------------------
+
+def normalize_epub_href(base_doc_href: str, img_src: str) -> str:
+    clean_src = img_src.split("#", 1)[0].split("?", 1)[0].strip()
+    if not clean_src:
+        return ""
+    base_dir = os.path.dirname(base_doc_href)
+    joined = os.path.normpath(os.path.join(base_dir, clean_src)).replace("\\", "/")
+    return joined.lstrip("./")
+
+
+def build_image_manifest_map(book: epub.EpubBook) -> Dict[str, Tuple[bytes, str]]:
+    image_map: Dict[str, Tuple[bytes, str]] = {}
+
+    for item in book.get_items_of_type(ebooklib.ITEM_IMAGE):
+        item_name = item.get_name().replace("\\", "/").lstrip("./")
+        _, ext = os.path.splitext(item_name.lower())
+        if ext == ".jpeg":
+            ext = ".jpg"
+        if ext not in SUPPORTED_IMAGE_EXTS:
+            media_map = {
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/png": ".png",
+                "image/gif": ".gif",
+                "image/svg+xml": ".svg",
+            }
+            ext = media_map.get((item.media_type or "").lower(), ".jpg")
+
+        data = item.get_content()
+        image_map[item_name] = (data, ext)
+        image_map[os.path.basename(item_name)] = (data, ext)
+
+    return image_map
+
+
+def render_chapter_to_folder(
+    chapter: ChapterUnit,
+    chapter_dir: Path,
+    image_map: Dict[str, Tuple[bytes, str]],
+    book_image_counter: int,
+) -> Tuple[int, int]:
+    chapter_dir.mkdir(parents=True, exist_ok=True)
+    soup = BeautifulSoup(chapter.html_content, "html.parser")
+    chapter_img_count = 0
+
+    for img_tag in soup.find_all("img"):
+        if not isinstance(img_tag, Tag):
+            continue
+        src = img_tag.get("src", "")
+        resolved = normalize_epub_href(chapter.epub_href, src)
+        base_name = os.path.basename(resolved)
+
+        entry = image_map.get(resolved) or image_map.get(base_name)
+        if entry:
+            img_bytes, ext = entry
+            book_image_counter += 1
+            chapter_img_count += 1
+            img_filename = f"image-{book_image_counter:03d}{ext}"
+            (chapter_dir / img_filename).write_bytes(img_bytes)
+            img_tag["src"] = img_filename
+        else:
+            img_tag.decompose()
+
+    markdown_text = md(str(soup), heading_style="ATX", bullets="-").strip()
+    markdown_text = re.sub(r"\n{3,}", "\n\n", markdown_text)
+    if chapter.title and not markdown_text.lstrip("#").strip().lower().startswith(chapter.title.lower()):
+        markdown_text = f"# {chapter.title}\n\n{markdown_text}"
+
+    (chapter_dir / "index.md").write_text(f"{markdown_text}\n", encoding="utf-8")
+    return book_image_counter, chapter_img_count
+
+
+def write_book_index_yaml(
+    book_root: Path,
+    metadata: BookMetadata,
+    total_parts: int,
+    total_chapters: int,
+    total_images: int,
+) -> None:
+    book_root.mkdir(parents=True, exist_ok=True)
+    payload = metadata.to_yaml_dict(
+        total_parts=total_parts,
+        total_chapters=total_chapters,
+        total_images=total_images,
+    )
+    yaml_text = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    (book_root / "index.yaml").write_text(yaml_text, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# TUI Prompts & Path Validation
+# ---------------------------------------------------------------------------
+
+def print_banner() -> None:
+    banner = (
+        f"[bold white]{PROJECT_NAME} v{SCRIPT_VERSION} ({SCRIPT_FILENAME})[/bold white]\n"
+        f"[bold cyan]Author :[/bold cyan] {AUTHOR_BRAND} ({AUTHOR_GITHUB_HANDLE})\n"
+        f"[bold cyan]Website:[/bold cyan] {AUTHOR_WEB}\n"
+        f"[bold cyan]GitHub :[/bold cyan] {AUTHOR_GITHUB}\n"
+        f"[bold cyan]YouTube:[/bold cyan] {AUTHOR_YOUTUBE}"
+    )
+    console.print(Panel(banner, border_style="bright_blue", expand=False))
+
+
+def prompt_directory(prompt_label: str, must_exist: bool) -> Path:
+    while True:
+        raw = Prompt.ask(f"[bold cyan]{prompt_label}[/bold cyan]").strip()
+        target = Path(os.path.expanduser(raw)).resolve()
+
+        if must_exist:
+            if not target.exists() or not target.is_dir():
+                console.print(f"[bold red]Invalid source folder:[/bold red] {target}")
+                continue
+            return target
+
+        if target.exists() and not target.is_dir():
+            console.print(f"[bold red]Path exists and is not a folder:[/bold red] {target}")
+            continue
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            return target
+        except OSError as exc:
+            console.print(f"[bold red]Cannot create output folder:[/bold red] {exc}")
+
+
+def prompt_overwrite_choice(book_folder: str, rel_chapter: Path) -> str:
+    console.print(
+        Panel(
+            f"[bold yellow]Existing target detected[/bold yellow]\n"
+            f"Book   : [cyan]{book_folder}[/cyan]\n"
+            f"Chapter: [green]{rel_chapter / 'index.md'}[/green]",
+            border_style="yellow",
+        )
+    )
+
+    options = [
+        (OVERWRITE_SKIP, "Skip"),
+        (OVERWRITE_CHAPTER, "Overwrite chapter"),
+        (OVERWRITE_BOOK, "Overwrite entire book"),
+        (OVERWRITE_ALL_BOOKS, "Overwrite all books"),
+    ]
+
+    try:
+        picked = radiolist_dialog(
+            title="Overwrite Action Required",
+            text=f"Existing chapter found:\n{rel_chapter}",
+            values=options,
+        ).run()
+        if picked:
+            return picked
+    except Exception:
+        pass
+
+    console.print("[1] Skip")
+    console.print("[2] Overwrite chapter")
+    console.print("[3] Overwrite entire book")
+    console.print("[4] Overwrite all books")
+    choice = Prompt.ask("Choose action", choices=["1", "2", "3", "4"], default="1")
+    return {
+        "1": OVERWRITE_SKIP,
+        "2": OVERWRITE_CHAPTER,
+        "3": OVERWRITE_BOOK,
+        "4": OVERWRITE_ALL_BOOKS,
+    }[choice]
+
+
+def discover_epubs_recursive(source_dir: Path) -> List[Path]:
+    return sorted(
+        p for p in source_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".epub"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main Batch Execution Engine
+# ---------------------------------------------------------------------------
+
+def run_batch_conversion(source_dir: Path, output_dir: Path, epub_files: List[Path]) -> None:
+    overwrite_all_books = False
+    summary: List[Tuple[str, str, str]] = []
+
+    for epub_path in epub_files:
+        console.rule(f"[bold magenta]{epub_path.name}[/bold magenta]")
+        try:
+            book = epub.read_epub(str(epub_path))
+        except Exception as exc:
+            console.print(f"[bold red]Read error:[/bold red] {exc}")
+            summary.append((epub_path.name, "Error", str(exc)))
+            continue
+
+        metadata = resolve_book_metadata(epub_path, book)
+        folder_name = metadata.folder_name()
+        book_root = output_dir / folder_name
+
+        chapters, total_parts = extract_chapters_and_parts(book)
+        image_map = build_image_manifest_map(book)
+
+        if not chapters:
+            console.print("[yellow]No chapters found; skipping book.[/yellow]")
+            summary.append((folder_name, "Skipped", "No chapters"))
+            continue
+
+        book_image_counter = 0
+        overwrite_this_book = overwrite_all_books
+        skip_this_book = False
+        written_count = 0
+        skipped_count = 0
+
+        if overwrite_this_book and book_root.exists():
+            shutil.rmtree(book_root)
+
+        for chap in chapters:
+            if skip_this_book:
+                break
+
+            if chap.part_num > 0:
+                chapter_dir = (
+                    book_root
+                    / f"part_{chap.part_num:02d}"
+                    / f"chapter_{chap.chapter_num:02d}"
+                )
+            else:
+                chapter_dir = book_root / f"chapter_{chap.chapter_num:02d}"
+
+            index_md = chapter_dir / "index.md"
+            rel_chap = chapter_dir.relative_to(output_dir)
+
+            if index_md.exists() and not overwrite_this_book:
+                action = prompt_overwrite_choice(folder_name, rel_chap)
+                if action == OVERWRITE_SKIP:
+                    skipped_count += 1
+                    continue
+                if action == OVERWRITE_CHAPTER:
+                    shutil.rmtree(chapter_dir)
+                elif action == OVERWRITE_BOOK:
+                    overwrite_this_book = True
+                    if book_root.exists():
+                        shutil.rmtree(book_root)
+                elif action == OVERWRITE_ALL_BOOKS:
+                    overwrite_all_books = True
+                    overwrite_this_book = True
+                    if book_root.exists():
+                        shutil.rmtree(book_root)
+
+            book_image_counter, _ = render_chapter_to_folder(
+                chapter=chap,
+                chapter_dir=chapter_dir,
+                image_map=image_map,
+                book_image_counter=book_image_counter,
+            )
+            written_count += 1
+
+        write_book_index_yaml(
+            book_root=book_root,
+            metadata=metadata,
+            total_parts=total_parts,
+            total_chapters=written_count,
+            total_images=book_image_counter,
+        )
+
+        detail = (
+            f"Parts: {total_parts}, Chapters: {written_count}, "
+            f"Skipped: {skipped_count}, Images: {book_image_counter}, "
+            f"Meta: {metadata.metadata_source}"
+        )
+        console.print(f"[bold green]Completed:[/bold green] {folder_name}")
+        console.print(f"  {detail}")
+        summary.append((folder_name, "Done", detail))
+
+    table = Table(title=f"Batch Conversion Report ({PROJECT_NAME} v{SCRIPT_VERSION})")
+    table.add_column("Book Folder", style="cyan")
+    table.add_column("Status", style="green")
+    table.add_column("Details", style="white")
+    for row in summary:
+        table.add_row(*row)
+    console.print(table)
+
+
+def main() -> int:
+    print_banner()
+    source_dir = prompt_directory("Source directory (recursive scan for .epub / .xml / .opf)", must_exist=True)
+    output_dir = prompt_directory("Output directory (standardized Markdown + index.yaml)", must_exist=False)
+
+    epub_files = discover_epubs_recursive(source_dir)
+    if not epub_files:
+        console.print(f"[bold yellow]No EPUB files found under:[/bold yellow] {source_dir}")
+        return 0
+
+    console.print(f"[bold green]Discovered {len(epub_files)} EPUB file(s).[/bold green]")
+    run_batch_conversion(source_dir, output_dir, epub_files)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
